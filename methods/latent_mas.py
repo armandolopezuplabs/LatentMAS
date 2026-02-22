@@ -6,8 +6,12 @@ from prompts import build_agent_message_sequential_latent_mas, build_agent_messa
 from utils import extract_gsm8k_answer, normalize_answer, extract_markdown_python_block, run_with_timeout
 import torch
 import argparse
-from vllm import SamplingParams
-import pdb
+
+try:
+    from vllm import SamplingParams
+    _HAS_VLLM = True
+except ImportError:
+    _HAS_VLLM = False
 
 try:
     from transformers.cache_utils import Cache
@@ -35,7 +39,7 @@ class LatentMASMethod:
         self.generate_bs = max(1, generate_bs)
         self.agents = default_agents()
         self.method_name = 'latent_mas'
-        self.vllm_device = args.device 
+        self.vllm_device = args.device
         self.HF_device = args.device2
         self.latent_only = bool(getattr(args, "latent_only", False)) if args else False
         self.sequential_info_only = bool(getattr(args, "sequential_info_only", False)) if args else False
@@ -43,11 +47,14 @@ class LatentMASMethod:
         if self.latent_only:
             self.sequential_info_only = True
 
-        self.sampling_params = SamplingParams(
-            temperature=temperature,
-            top_p=top_p,
-            max_tokens=args.max_new_tokens,
-        )
+        # Only create SamplingParams if vLLM is available and being used
+        self.sampling_params = None
+        if _HAS_VLLM and getattr(args, "use_vllm", False):
+            self.sampling_params = SamplingParams(
+                temperature=temperature,
+                top_p=top_p,
+                max_tokens=args.max_new_tokens,
+            )
         self.task = args.task
 
     @staticmethod
@@ -111,7 +118,7 @@ class LatentMASMethod:
 
                 if self.args.think:
                         wrapped_prompts = [f"{prompt}<think>" for prompt in prompts]
-                else: 
+                else:
                     wrapped_prompts = prompts
 
                 wrapped_encoded = self.model.tokenizer(
@@ -159,9 +166,9 @@ class LatentMASMethod:
 
                 if self.args.think:
                         judger_prompts = [f"{prompt}<think>" for prompt in prompts]
-                else: 
+                else:
                     judger_prompts = prompts
-                
+
                 judger_encoded = self.model.tokenizer(
                     judger_prompts,
                     return_tensors="pt",
@@ -211,11 +218,10 @@ class LatentMASMethod:
                 else:
                     python_code_to_exe = pred + "\n" + gold
                     ok, error_msg = run_with_timeout(python_code_to_exe, timeout=10)
-                
+
                 print(f'=========================================')
                 print(f'Question {idx}')
                 print(f'error_msg: {error_msg}')
-                # print(f'=========================================')
 
             elif self.task in ["aime2024", "aime2025"]:
                 pred = normalize_answer(extract_gsm8k_answer(final_text))
@@ -234,7 +240,7 @@ class LatentMASMethod:
                 gold = item.get("gold", "")
                 ok = (pred == gold) if (pred and gold) else False
                 error_msg = None
-            
+
             results.append(
                 {
                     "question": item["question"],
@@ -247,8 +253,11 @@ class LatentMASMethod:
                 }
             )
         return results
-    
+
     def run_batch_vllm(self, items: List[Dict]) -> List[Dict]:
+        if not _HAS_VLLM:
+            raise RuntimeError("vLLM is not installed. Cannot use run_batch_vllm.")
+
         if len(items) > self.generate_bs:
             raise ValueError("Batch size exceeds configured generate_bs")
 
@@ -259,7 +268,7 @@ class LatentMASMethod:
 
         embedding_record = []
         for agent in self.agents:
-            
+
             if self.args.prompt == "sequential":
                 batch_messages = [
                     build_agent_message_sequential_latent_mas(role=agent.role, question=item["question"], context="", method=self.method_name, args=self.args)
@@ -270,7 +279,7 @@ class LatentMASMethod:
                     build_agent_message_hierarchical_latent_mas(role=agent.role, question=item["question"], context="", method=self.method_name, args=self.args)
                     for item in items
                 ]
-                
+
             prompts, input_ids, attention_mask, tokens_batch = self.model.prepare_chat_batch(
                 batch_messages, add_generation_prompt=True
             )
@@ -281,7 +290,7 @@ class LatentMASMethod:
                 # to wrap all latent thoughts from previous agents
                 if self.args.think:
                         wrapped_prompts = [f"{prompt}<think>" for prompt in prompts]
-                else: 
+                else:
                     wrapped_prompts = prompts
 
                 wrapped_encoded = self.model.tokenizer(
@@ -319,7 +328,7 @@ class LatentMASMethod:
 
                 if self.sequential_info_only or self.latent_only:
                     embedding_record = embedding_record[-1:]
-                
+
                 for idx in range(batch_size):
                     mask = wrapped_mask[idx].bool()
                     trimmed_ids = wrapped_ids[idx][mask].to("cpu").tolist()
@@ -335,39 +344,39 @@ class LatentMASMethod:
                         }
                     )
             else:
-                
+
                 # A stack of [B, L_i, H]
                 past_embedding = torch.cat(embedding_record, dim=1).to(self.vllm_device)
-                
+
                 if self.args.think:
                     judger_prompts = [f"{prompt}<think>" for prompt in prompts]
-                else: 
+                else:
                     judger_prompts = prompts
-                
+
                 judger_encoded = self.model.tokenizer(
                     judger_prompts,
                     return_tensors="pt",
                     padding=True,
                     add_special_tokens=False,
-                ) 
+                )
                 judger_encoded = judger_encoded["input_ids"].to(self.model.HF_device)
                 # Get current prompt embedding
                 curr_prompt_emb = self.model.embedding_layer(judger_encoded).squeeze(0).to(self.vllm_device)
-                
+
                 # assert Qwen model
                 assert "Qwen" in self.args.model_name or "qwen" in self.args.model_name, "latent_embedding_position is only supported for Qwen models currently."
 
-                # handle latent embedding insertion position    
+                # handle latent embedding insertion position
                 len_of_left = []
                 for p in judger_prompts:
                     idx = p.find("<|im_start|>user\n")
                     # Get the text up to and including "<|im_start|>user\n"
                     left = p[: idx + len("<|im_start|>user\n")]
                     len_of_left.append(len(self.model.tokenizer(left)['input_ids']))
-                    
+
                 B, L, H = curr_prompt_emb.shape
                 _, Lp, H = past_embedding.shape  # assume shape consistency
-                    
+
                 whole_prompt_emb_list = []
                 for i in range(B):
                     insert_idx = len_of_left[i]
@@ -383,28 +392,21 @@ class LatentMASMethod:
                     for x in whole_prompt_emb_list
                 ])
 
-                # else:
-                    # Get full prompt embedding from cat with previous ones 
-                    # B L H B L H
-                    # whole_prompt_emb = torch.cat([past_embedding, curr_prompt_emb], dim=1)
-                
-                # pdb.set_trace()              
-                
-                # Use vLLM 
+                # Use vLLM
                 prompt_embeds_list = [
                     {
                         "prompt_embeds": embeds
-                    } for embeds in whole_prompt_emb 
+                    } for embeds in whole_prompt_emb
                 ]
-                
-                
+
+
                 outputs = self.model.vllm_engine.generate(
                     prompt_embeds_list,
                     self.sampling_params,
                 )
 
                 generated_texts = [out.outputs[0].text.strip() for out in outputs]
-                    
+
                 for idx in range(batch_size):
                     text_out = generated_texts[idx].strip()
                     final_texts[idx] = text_out

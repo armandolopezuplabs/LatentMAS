@@ -1,9 +1,13 @@
 import os
 import csv
+import warnings
+
 import torch
 import matplotlib.pyplot as plt
 from typing import Dict, List, Optional, Tuple
 from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from device_utils import get_device, get_dtype, empty_cache
 
 try:
     from vllm import LLM, SamplingParams
@@ -36,32 +40,37 @@ class ModelWrapper:
         self.latent_space_realign = bool(getattr(args, "latent_space_realign", False)) if args else False
         self._latent_realign_matrices: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
         self.args = args
+        self._mps_matmul_needs_cpu: Optional[bool] = None  # cached after first probe
 
         # for ablation
         self.pre_aligned = None
 
+        # Disable vLLM on MPS before attempting initialization
+        if self.use_vllm and device.type == "mps":
+            warnings.warn("vLLM is not supported on MPS/Apple Silicon. Falling back to HF backend.")
+            self.use_vllm = False
+
         if self.use_vllm:
-            
             tp_size = max(1, int(getattr(args, "tensor_parallel_size", 1)))
             gpu_util = float(getattr(args, "gpu_memory_utilization", 0.9))
-            
+
             print(f"[vLLM] Using vLLM backend for model {model_name}")
-            if args.enable_prefix_caching and args.method == "latent_mas": 
+            if args.enable_prefix_caching and args.method == "latent_mas":
                 self.vllm_engine = LLM(model=model_name, tensor_parallel_size=tp_size, gpu_memory_utilization=gpu_util, enable_prefix_caching=True, enable_prompt_embeds=True)
             else:
                 self.vllm_engine = LLM(model=model_name, tensor_parallel_size=tp_size, gpu_memory_utilization=gpu_util)
             self.tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
-            
+
             use_second_hf = bool(getattr(args, "use_second_HF_model", False)) if args else False
             if use_second_hf:
+                device2 = torch.device(args.device2)
                 self.HF_model = AutoModelForCausalLM.from_pretrained(
                     model_name,
-                    torch_dtype=(torch.bfloat16 if torch.cuda.is_available() else torch.float32),
-                ).to(args.device2).eval() 
+                    torch_dtype=get_dtype(device2),
+                ).to(device2).eval()
                 self.embedding_layer = self.HF_model.get_input_embeddings()
-                self.HF_device = args.device2
-                # if self.latent_space_realign:
-                self._ensure_latent_realign_matrix(self.HF_model, torch.device(self.HF_device), args)
+                self.HF_device = device2
+                self._ensure_latent_realign_matrix(self.HF_model, self.HF_device, args)
             elif self.latent_space_realign:
                 raise ValueError("latent_space_realign requires --use_second_HF_model when using vLLM backend.")
             _ensure_pad_token(self.tokenizer)
@@ -70,10 +79,11 @@ class ModelWrapper:
         # fallback: normal transformers path
         self.tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
         _ensure_pad_token(self.tokenizer)
+        optimal_dtype = get_dtype(device)
         with torch.no_grad():
             self.model = AutoModelForCausalLM.from_pretrained(
                 model_name,
-                torch_dtype=(torch.bfloat16 if torch.cuda.is_available() else torch.float32),
+                torch_dtype=optimal_dtype,
             )
         if len(self.tokenizer) != self.model.get_input_embeddings().weight.shape[0]:
             self.model.resize_token_embeddings(len(self.tokenizer))
@@ -154,7 +164,7 @@ class ModelWrapper:
         outputs = self.vllm_engine.generate(prompts, sampling_params)
         generations = [out.outputs[0].text.strip() for out in outputs]
         return generations
-    
+
     def _build_latent_realign_matrix(self, model, device, args) -> Tuple[torch.Tensor, torch.Tensor]:
         input_embeds = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
         output_embeds = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
@@ -167,8 +177,11 @@ class ModelWrapper:
             or not hasattr(output_embeds, "weight")
         ):
             raise RuntimeError("Cannot build latent realignment matrix: embedding weights not accessible.")
-        input_weight = input_embeds.weight.detach().to(device=device, dtype=torch.float32)
-        output_weight = output_embeds.weight.detach().to(device=device, dtype=torch.float32)
+
+        # Perform matrix computation on CPU for MPS compatibility (large matmul + linalg.solve)
+        compute_device = "cpu" if device.type == "mps" else device
+        input_weight = input_embeds.weight.detach().to(device=compute_device, dtype=torch.float32)
+        output_weight = output_embeds.weight.detach().to(device=compute_device, dtype=torch.float32)
         gram = torch.matmul(output_weight.T, output_weight)
         reg = 1e-5 * torch.eye(gram.shape[0], device=gram.device, dtype=gram.dtype)
         gram = gram + reg
@@ -181,6 +194,10 @@ class ModelWrapper:
         else:
             # keep the matrix, for further normalization
             realign_matrix = torch.eye(realign_matrix.shape[0], device=realign_matrix.device, dtype=realign_matrix.dtype)
+
+        # Move results back to the actual device
+        realign_matrix = realign_matrix.to(device)
+        target_norm = target_norm.to(device)
 
         return realign_matrix, target_norm
 
@@ -204,7 +221,21 @@ class ModelWrapper:
     def _apply_latent_realignment(self, hidden: torch.Tensor, model: torch.nn.Module) -> torch.Tensor:
         matrix, target_norm = self._ensure_latent_realign_matrix(model, hidden.device, self.args)
         hidden_fp32 = hidden.to(torch.float32)
-        aligned = torch.matmul(hidden_fp32, matrix)
+        matrix_fp32 = matrix.to(torch.float32)
+
+        # For MPS: probe once whether matmul works on-device, then cache the result
+        if hidden.device.type == "mps" and self._mps_matmul_needs_cpu is None:
+            try:
+                _probe = torch.matmul(hidden_fp32[:1, :1], matrix_fp32[:1, :1])
+                self._mps_matmul_needs_cpu = False
+            except RuntimeError:
+                warnings.warn("MPS matmul not supported for realignment, using CPU fallback for all subsequent calls.")
+                self._mps_matmul_needs_cpu = True
+
+        if self._mps_matmul_needs_cpu:
+            aligned = torch.matmul(hidden_fp32.cpu(), matrix_fp32.cpu()).to(hidden.device)
+        else:
+            aligned = torch.matmul(hidden_fp32, matrix_fp32)
 
         aligned_norm = aligned.norm(dim=-1, keepdim=True).clamp_min(1e-6)
         pre_aligned = aligned.detach().clone()
@@ -327,7 +358,7 @@ class ModelWrapper:
 
             if step == 0:
                 e_t_plus_1 = latent_vec.detach().clone()
-            
+
             latent_embed = latent_vec.unsqueeze(1)
 
             past_len = _past_length(past)
@@ -348,7 +379,7 @@ class ModelWrapper:
             last_hidden = outputs.hidden_states[-1][:, -1, :]
 
         return past
-    
+
     @torch.no_grad()
     def generate_latent_batch_hidden_state(
         self,
@@ -383,11 +414,11 @@ class ModelWrapper:
         )
         past = outputs.past_key_values
         last_hidden = outputs.hidden_states[-1][:, -1, :]
-        
-        curr_output_embedding = [] 
+
+        curr_output_embedding = []
         curr_output_embedding.append(outputs.hidden_states[0])  # input embedding
-        
-        
+
+
         for _ in range(latent_steps):
 
             source_model = self.HF_model if hasattr(self, "HF_model") else self.model
@@ -413,4 +444,3 @@ class ModelWrapper:
             curr_output_embedding.append(latent_embed.detach())
 
         return past, torch.cat(curr_output_embedding, dim=1) # Output input embeddings
-

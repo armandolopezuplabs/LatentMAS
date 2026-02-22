@@ -266,6 +266,69 @@ CUDA_VISIBLE_DEVICES=0,1 python run.py --method latent_mas --model_name Qwen/Qwe
 > We modify the partial inner package inside vLLM backend for our method implementation.
 > Note minor numeric differences may arise compared to offical HF backend due to different decoding (generation) strategies. Please Use the HF backend to reproduce the official published results.
 
+## Running on Apple Silicon (macOS)
+
+LatentMAS can run on Apple Silicon Macs using PyTorch's MPS (Metal Performance Shaders) backend.
+
+### Hardware Requirements
+
+- Apple Silicon (M1, M2, M3, M4 or later)
+- macOS 12.3 or later (Sequoia 15+ recommended)
+- Minimum 16 GB unified memory
+
+### Model Recommendations by RAM
+
+| Unified Memory | Recommended Model | Notes |
+|---|---|---|
+| 16 GB | Qwen/Qwen3-4B | Tight fit, close `max_new_tokens` |
+| 32 GB | Qwen/Qwen3-8B | Comfortable |
+| 48 GB | Qwen/Qwen3-8B or Qwen/Qwen3-14B | 14B is tight |
+| 64 GB+ | Qwen/Qwen3-14B | Comfortable |
+
+### Setup
+
+```bash
+conda create -n latentmas python=3.10 -y
+conda activate latentmas
+pip install -r requirements.txt
+```
+
+### Verify MPS Compatibility
+
+```bash
+python test_mps_compat.py
+```
+
+### Running Experiments
+
+The `--device` flag defaults to `mps` automatically on macOS. No `CUDA_VISIBLE_DEVICES` needed.
+
+```bash
+# Baseline
+python run.py --method baseline --model_name Qwen/Qwen3-8B --task gsm8k --max_samples 10 --max_new_tokens 2048
+
+# TextMAS
+python run.py --method text_mas --model_name Qwen/Qwen3-8B --task gsm8k --prompt sequential --max_samples 10 --max_new_tokens 2048
+
+# LatentMAS
+python run.py --method latent_mas --model_name Qwen/Qwen3-8B --task gsm8k --prompt sequential --max_samples 10 --max_new_tokens 2048
+
+# LatentMAS with realignment
+python run.py --method latent_mas --model_name Qwen/Qwen3-8B --task gsm8k --prompt sequential --max_samples 10 --max_new_tokens 2048 --latent_space_realign
+
+# Force CPU fallback
+python run.py --method baseline --model_name Qwen/Qwen3-4B --task gsm8k --max_samples 5 --max_new_tokens 1024 --force_cpu
+```
+
+### Known Limitations
+
+- **No vLLM**: vLLM does not support macOS. The `--use_vllm` flag is automatically disabled on MPS.
+- **No multi-GPU**: MPS has a single device. `--use_second_HF_model` and `--device2` are ignored.
+- **dtype**: Uses `float16` instead of `bfloat16` (limited MPS support for bfloat16).
+- **Latent realignment**: The realignment matrix is computed on CPU then transferred to MPS.
+- **Speed**: MPS inference is slower than CUDA but functional. Prioritize correctness.
+
+
 ## 📚 Citation
 
 💫 If you find **LatentMAS** helpful, please kindly give us a star ⭐️ and cite below. Thanks!

@@ -1,7 +1,11 @@
 import argparse
 import json
+import os
+import platform
+import warnings
 from typing import Dict, List, Tuple
 
+import torch
 from tqdm import tqdm
 
 from data import (
@@ -19,8 +23,14 @@ from methods.baseline import BaselineMethod
 from methods.latent_mas import LatentMASMethod
 from methods.text_mas import TextMASMethod
 from models import ModelWrapper
-from utils import auto_device, set_seed
+from device_utils import get_device, get_dtype
+from utils import set_seed
 import time
+
+
+# MPS workaround: disable memory high watermark to prevent OOM with large models
+if torch.backends.mps.is_available():
+    os.environ["PYTORCH_MPS_HIGH_WATERMARK_RATIO"] = "0.0"
 
 
 def evaluate(preds: List[Dict]) -> Tuple[float, int]:
@@ -43,8 +53,8 @@ def process_batch(
     if remaining <= 0:
         return processed, preds
     current_batch = batch[:remaining]
-    if args.method == "latent_mas" and args.use_vllm: 
-        results = method.run_batch_vllm(current_batch) 
+    if args.method == "latent_mas" and args.use_vllm:
+        results = method.run_batch_vllm(current_batch)
     else:
         results = method.run_batch(current_batch)
     if len(results) > remaining:
@@ -88,15 +98,23 @@ def main():
     parser.add_argument("--method", choices=["baseline", "text_mas", "latent_mas"], required=True,
                         help="Which multi-agent method to run: 'baseline', 'text_mas', or 'latent_mas'.")
     parser.add_argument("--model_name", type=str, required=True,
-                        choices=["Qwen/Qwen3-4B", "Qwen/Qwen3-4B", "Qwen/Qwen3-14B"],
                         help="Model choices to use for experiments (e.g. 'Qwen/Qwen3-14B').")
     parser.add_argument("--max_samples", type=int, default=-1, help="Number of questions to evaluate; set -1 to use all samples.")
     parser.add_argument("--task", choices=["gsm8k", "aime2024", "aime2025", "gpqa", "arc_easy", "arc_challenge", "mbppplus", 'humanevalplus', 'medqa'], default="gsm8k",
                         help="Dataset/task to evaluate. Controls which loader is used.")
     parser.add_argument("--prompt", type=str, choices=["sequential", "hierarchical"], default="sequential", help="Multi-agent system architecture: 'sequential' or 'hierarchical'.")
 
+    # Determine default device based on platform
+    if torch.backends.mps.is_available():
+        default_device = "mps"
+    elif torch.cuda.is_available():
+        default_device = "cuda"
+    else:
+        default_device = "cpu"
+
     # other args
-    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--device", type=str, default=default_device)
+    parser.add_argument("--force_cpu", action="store_true", help="Force CPU execution (fallback)")
     parser.add_argument("--split", type=str, default="test")
     parser.add_argument("--max_new_tokens", type=int, default=4096)
     parser.add_argument("--latent_steps", type=int, default=0, help="Number of latent steps for LatentMAS method")
@@ -112,20 +130,44 @@ def main():
     parser.add_argument("--use_vllm", action="store_true", help="Use vLLM backend for generation")
     parser.add_argument("--enable_prefix_caching", action="store_true", help="Enable prefix caching in vLLM for latent_mas")
     parser.add_argument("--use_second_HF_model", action="store_true", help="Use a second HF model for latent generation in latent_mas")
-    parser.add_argument("--device2", type=str, default="cuda:1")
+    # Default device2 based on available hardware
+    if torch.cuda.is_available() and torch.cuda.device_count() > 1:
+        default_device2 = "cuda:1"
+    elif torch.cuda.is_available():
+        default_device2 = "cuda:0"
+    elif torch.backends.mps.is_available():
+        default_device2 = "mps"
+    else:
+        default_device2 = "cpu"
+    parser.add_argument("--device2", type=str, default=default_device2)
     parser.add_argument("--tensor_parallel_size", type=int, default=1, help="How many GPUs vLLM should shard the model across")
     parser.add_argument("--gpu_memory_utilization", type=float, default=0.9, help="Target GPU memory utilization for vLLM")
 
     args = parser.parse_args()
-    
+
+    # Handle --force_cpu override
+    if args.force_cpu:
+        args.device = "cpu"
+
+    # Warn about vLLM on MPS
+    if args.use_vllm and args.device == "mps":
+        warnings.warn("vLLM is not available on MPS/Apple Silicon. Falling back to HF backend.")
+        args.use_vllm = False
+
+    # Warn about second HF model on MPS (single device)
+    if args.use_second_HF_model and args.device == "mps":
+        warnings.warn("--use_second_HF_model is not supported on MPS (single device). Ignoring.")
+        args.use_second_HF_model = False
+
     if args.method == "latent_mas" and args.use_vllm:
-        args.use_second_HF_model = True 
+        args.use_second_HF_model = True
         args.enable_prefix_caching = True
-    
+
     set_seed(args.seed)
-    device = auto_device(args.device)
+    device = get_device(args.device)
+    print(f"[Device] Using device: {device} (dtype: {get_dtype(device)})")
     model = ModelWrapper(args.model_name, device, use_vllm=args.use_vllm, args=args)
-    
+
     start_time = time.time()
 
     common_kwargs = dict(
@@ -133,7 +175,7 @@ def main():
         top_p=args.top_p,
     )
 
-    # method selection 
+    # method selection
     if args.method == "baseline":
         method = BaselineMethod(
             model,
@@ -157,14 +199,14 @@ def main():
             latent_steps=args.latent_steps,
             judger_max_new_tokens=args.max_new_tokens,
             **common_kwargs,
-            generate_bs=args.generate_bs, 
+            generate_bs=args.generate_bs,
             args=args,
         )
 
     preds: List[Dict] = []
     processed = 0
     batch: List[Dict] = []
-    
+
     # dataset loading
     if args.task == "gsm8k":
         dataset_iter = load_gsm8k(split=args.split)
@@ -188,7 +230,7 @@ def main():
         raise ValueError(f'no {args.task} support')
 
     if args.max_samples == -1:
-        dataset_iter = list(dataset_iter)  
+        dataset_iter = list(dataset_iter)
         args.max_samples = len(dataset_iter)
 
     progress = tqdm(total=args.max_samples)
@@ -222,17 +264,18 @@ def main():
             args=args,
         )
     progress.close()
-    
+
     total_time = time.time() - start_time
 
     acc, correct = evaluate(preds)
-    
+
     # Load results in JSON format
     print(
         json.dumps(
             {
                 "method": args.method,
                 "model": args.model_name,
+                "device": str(device),
                 "split": args.split,
                 "seed": args.seed,
                 "max_samples": args.max_samples,
